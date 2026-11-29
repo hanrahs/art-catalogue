@@ -5,7 +5,7 @@
  * Android's share menu; the laptop opens that file to view the catalogue.
  */
 
-const APP_VERSION = '1.1.0';
+const APP_VERSION = '1.1.1';
 
 /* =========================================================================
  * Helpers
@@ -596,7 +596,7 @@ function bannersHtml() {
       : `<div class="banner">To view your catalogue on this device, open your latest backup file from OneDrive. <button class="link" data-go="restore">Open backup…</button></div>`;
   }
   const n = settings.changes;
-  if (n > 0 && (Date.now() - +LS.get('lastBackup', 0) > 2 * 864e5 || n >= 15))
+  if (n > 0 && (S.works.length || S.artists.size) && (Date.now() - +LS.get('lastBackup', 0) > 2 * 864e5 || n >= 15))
     return `<div class="banner">${plural(n, 'change')} since your last backup. <button class="link" data-go="backup">Back up now</button></div>`;
   return '';
 }
@@ -1333,7 +1333,7 @@ async function buildBackup(onProgress) {
 }
 
 async function doBackup() {
-  if (!S.works.length && !S.artists.size) { toast('Nothing to back up yet'); return; }
+  if (!S.works.length && !S.artists.size) { settings.changes = 0; renderTab(); toast('Nothing to back up yet'); return; }
   let res;
   try {
     toast('Preparing backup…', 0);
