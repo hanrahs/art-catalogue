@@ -5,7 +5,7 @@
  * Android's share menu; the laptop opens that file to view the catalogue.
  */
 
-const APP_VERSION = '1.0.3';
+const APP_VERSION = '1.1.0';
 
 /* =========================================================================
  * Helpers
@@ -53,14 +53,19 @@ const ICON = {
 };
 
 /* =========================================================================
- * Storage (IndexedDB): works, photos (images + PDFs), artists
+ * Storage (IndexedDB): works, photos (images + PDFs), artists, and originals
+ * (full-quality camera files for My collection, kept until sent to OneDrive and
+ * not included in backups)
  * ========================================================================= */
 const DB = {
   db: null,
   open() {
     return new Promise((res, rej) => {
-      const r = indexedDB.open('art-catalogue', 1);
-      r.onupgradeneeded = () => { for (const s of ['works', 'photos', 'artists']) r.result.createObjectStore(s, { keyPath: 'id' }); };
+      const r = indexedDB.open('art-catalogue', 2);
+      r.onupgradeneeded = () => {
+        for (const s of ['works', 'photos', 'artists', 'originals'])
+          if (!r.result.objectStoreNames.contains(s)) r.result.createObjectStore(s, { keyPath: 'id' });
+      };
       r.onsuccess = () => { this.db = r.result; res(); };
       r.onerror = () => rej(r.error);
     });
@@ -253,8 +258,12 @@ async function toJpeg(bmp, max, q) {
   ctx.drawImage(bmp, 0, 0, c.width, c.height);
   return new Promise(r => c.toBlob(r, 'image/jpeg', q));
 }
+// Photo size kept in the app, by gallery. My collection also keeps the untouched
+// original (see sendOriginals).
+const PHOTO_MAX = { mine: 2000, liked: 1400 };
+
 // Saves a photo (resized) or a PDF into the photos store and returns its record.
-async function storeFile(file, max = 2000) {
+async function storeFile(file, max = 2000, keepOriginal = false) {
   if (file.type === 'application/pdf' || /\.pdf$/i.test(file.name)) {
     const p = { id: uid(), kind: 'pdf', blob: new Blob([await file.arrayBuffer()], { type: 'application/pdf' }), name: file.name };
     await DB.put('photos', p);
@@ -266,9 +275,15 @@ async function storeFile(file, max = 2000) {
   const p = { id: uid(), kind: 'image', w: bmp.width, h: bmp.height, name: file.name,
     blob: await toJpeg(bmp, max, 0.86), thumb: await toJpeg(bmp, 480, 0.8) };
   bmp.close();
+  if (keepOriginal) {
+    const type = file.type || 'image/jpeg';
+    await DB.put('originals', { id: p.id, blob: new Blob([await file.arrayBuffer()], { type }), type, name: file.name, sent: 0 });
+  }
   await DB.put('photos', p);
   return p;
 }
+// Deletes photos/documents along with any originals kept for them.
+async function delPhotos(ids) { await DB.del('photos', ids); await DB.del('originals', ids); }
 
 const urls = new Map(); // `${id}:f|t` -> { kind, url, name }
 async function photoInfo(id, full) {
@@ -332,29 +347,29 @@ class PhotoSet {
       </div>
       ${this.cover && this.ids.length > 1 ? '<p class="hint">Tap a photo to make it the cover.</p>' : ''}`;
   }
-  async add(files, max) {
+  async add(files, gallery = 'mine') {
     if (!files.length) return;
     toast(`Adding ${plural(files.length, this.docs ? 'file' : 'photo')}…`, 0);
     for (const f of files) {
-      try { const p = await storeFile(f, max); this.ids.push(p.id); this.added.push(p.id); }
+      try { const p = await storeFile(f, PHOTO_MAX[gallery], !this.docs && gallery === 'mine'); this.ids.push(p.id); this.added.push(p.id); }
       catch (e) { toast(e.message); return; }
     }
     toast('', 1);
   }
   remove(id) {
     this.ids = this.ids.filter(x => x !== id);
-    if (this.added.includes(id)) { this.added = this.added.filter(x => x !== id); DB.del('photos', id); forget(id); }
+    if (this.added.includes(id)) { this.added = this.added.filter(x => x !== id); delPhotos(id); forget(id); }
     else this.removed.push(id);
   }
-  async discard() { await DB.del('photos', this.added); this.added.forEach(forget); this.added = []; }
-  async commit() { await DB.del('photos', this.removed); this.removed.forEach(forget); this.added = []; this.removed = []; }
-  wire(container, onChange, getMax = () => 2000) {
+  async discard() { await delPhotos(this.added); this.added.forEach(forget); this.added = []; }
+  async commit() { await delPhotos(this.removed); this.removed.forEach(forget); this.added = []; this.removed = []; }
+  wire(container, onChange, getGallery = () => 'mine') {
     const render = () => { container.innerHTML = this.html(); hydrate(container); };
     container.addEventListener('click', async e => {
       const pick = e.target.closest('[data-pick]');
       if (pick) {
         const files = await pickFiles(pick.dataset.pick);
-        if (files.length) { await this.add(files, getMax()); render(); onChange(); }
+        if (files.length) { await this.add(files, getGallery()); render(); onChange(); }
         return;
       }
       const t = e.target.closest('.pt');
@@ -773,10 +788,8 @@ function openEditor({ id, gallery = 'mine', draft } = {}) {
     form.innerHTML = fieldsHtml(w);
     $('.ed-docs', el).hidden = w.gallery !== 'mine';
   };
-  const maxSize = () => w.gallery === 'liked' ? 1400 : 2000;
-
   renderForm();
-  photos.wire($('.ed-photos', el), changed, maxSize);
+  photos.wire($('.ed-photos', el), changed, () => w.gallery);
   docs.wire($('.docs', el), changed);
   form.addEventListener('input', changed);
   form.addEventListener('click', e => {
@@ -827,7 +840,7 @@ function openEditor({ id, gallery = 'mine', draft } = {}) {
     if (a === 'delete') {
       if (!await confirmDlg('Delete this artwork?', `“${w.title || 'Untitled'}” and its photos will be removed from this device.`, 'Delete', true)) return;
       await DB.del('works', w.id);
-      await DB.del('photos', [...photos.ids, ...photos.removed, ...docs.ids, ...docs.removed]);
+      await delPhotos([...photos.ids, ...photos.removed, ...docs.ids, ...docs.removed]);
       [...photos.ids, ...docs.ids].forEach(forget);
       S.works = S.works.filter(x => x.id !== w.id);
       touched();
@@ -937,7 +950,7 @@ function openQuick(gallery = 'liked', draft) {
     await saving;
     if (!files.length) return;
     if (replace) [...set().ids].forEach(id => set().remove(id));
-    await set().add(files, cur.gallery === 'liked' ? 1400 : 2000);
+    await set().add(files, cur.gallery);
     renderShot(); saveDraft();
   };
 
@@ -1006,7 +1019,7 @@ function openQuick(gallery = 'liked', draft) {
         await saving;
         toast('Saved', 1500);
         const files = await shot;
-        if (files.length) { await set().add(files, cur.gallery === 'liked' ? 1400 : 2000); renderShot(); saveDraft(); }
+        if (files.length) { await set().add(files, cur.gallery); renderShot(); saveDraft(); }
       } else addPhotos('camera');
     }
     else if (a === 'finish') {
@@ -1296,7 +1309,8 @@ async function readZip(blob) {
 const README = `Art Catalogue backup
 
 This file holds your whole catalogue: data.json has the details, photos/ and docs/
-have the full-size photos and documents, thumbs/ has small previews.
+have the photos (up to 2000px) and documents, thumbs/ has small previews.
+Full-quality originals aren't in here — they're sent to OneDrive separately.
 
 To view or restore it, open https://hanrahs.github.io/art-catalogue/ and choose
 Backup → Open backup file.`;
@@ -1391,6 +1405,7 @@ async function doRestore() {
     await DB.putMany('artists', data.artists || []);
   } catch (e) { toast('Opening the backup failed: ' + e.message, 8000); return; }
   await loadState();
+  await cleanupOrphans();
   settings.changes = 0;
   LS.set('loadedBackup', Date.parse(data.exported));
   LS.set('lastBackup', Date.now());
@@ -1409,6 +1424,78 @@ async function cleanupOrphans() {
   if (q) addAll(q.photos?.ids);
   const orphans = (await DB.keys('photos')).filter(id => !used.has(id));
   await DB.del('photos', orphans);
+  // Originals are only kept for photos of works in My collection (or still being edited).
+  const keep = new Set();
+  S.works.forEach(w => { if (w.gallery === 'mine') (w.photos || []).forEach(x => keep.add(x)); });
+  if (d) { (d.photos?.ids || []).forEach(x => keep.add(x)); (d.photos?.removed || []).forEach(x => keep.add(x)); }
+  if (q) (q.photos?.ids || []).forEach(x => keep.add(x));
+  await DB.del('originals', (await DB.keys('originals')).filter(id => !keep.has(id)));
+}
+
+/* =========================================================================
+ * Full-quality originals → OneDrive
+ * ========================================================================= */
+// Originals for My collection photos that haven't been sent yet, with a readable file name.
+async function unsentOriginals() {
+  const owner = new Map();
+  S.works.forEach(w => { if (w.gallery === 'mine') (w.photos || []).forEach((id, i) => owner.set(id, { w, n: i + 1 })); });
+  const safe = s => String(s || '').replace(/[\\/:*?"<>|\u0000-\u001f]+/g, ' ').replace(/\s+/g, ' ').trim();
+  const out = [];
+  for (const id of await DB.keys('originals')) {
+    const o = owner.get(id);
+    if (!o) continue;
+    const rec = await DB.get('originals', id);
+    if (!rec || rec.sent) continue;
+    const ext = (/\.(\w{2,5})$/.exec(rec.name || '')?.[1] || (rec.type.split('/')[1] || 'jpg').replace('jpeg', 'jpg')).toLowerCase();
+    // The short id on the end keeps names unique if a photo is later replaced.
+    const base = [safe(o.w.artist), safe(o.w.title) || 'Untitled'].filter(Boolean).join(' – ').slice(0, 90);
+    out.push({ rec, file: new File([rec.blob], `${base} (${o.n}) ${id.slice(-4)}.${ext}`, { type: rec.type }) });
+  }
+  return out;
+}
+
+// Shares the waiting originals in batches — Android's share menu won't take too many
+// files at once — then marks each batch as sent. Originals stay on the phone.
+async function sendOriginals() {
+  toast('Gathering photos…', 0);
+  let items;
+  try { items = await unsentOriginals(); } catch (e) { toast('Couldn’t read the photos: ' + e.message, 6000); return; }
+  toast('', 1);
+  if (!items.length) { toast('All full-quality photos have already been sent'); return; }
+  const batches = [];
+  for (const it of items) {
+    const b = batches.at(-1);
+    if (b && b.length < 10 && b.reduce((s, x) => s + x.file.size, 0) + it.file.size < 40e6) b.push(it);
+    else batches.push([it]);
+  }
+  const phone = isTouch() && navigator.canShare?.({ files: batches[0].map(x => x.file) });
+  let i = 0;
+  await modal(`<h3>Full-quality photos</h3>
+    <p class="op-status"></p>
+    <p class="hint">${phone ? 'Tap <b>Send</b>, choose <b>OneDrive</b> in the share menu, then pick a folder (e.g. Pictures › Art Catalogue). Use the same folder each time.' : 'The photos will download — move them into your OneDrive folder.'}</p>
+    <div class="btns col">
+      <button class="btn primary" data-a="send"></button>
+      <button class="btn link" data-v="">Close</button>
+    </div>`,
+  (el, done) => {
+    const show = () => {
+      const left = batches.slice(i).flat();
+      $('.op-status', el).textContent = `${plural(left.length, 'photo')} waiting to send (${fmtBytes(left.reduce((s, x) => s + x.file.size, 0))}).`;
+      $('[data-a=send]', el).textContent = batches.length - i > 1 ? `Send batch ${i + 1} of ${batches.length}…` : 'Send…';
+    };
+    show();
+    $('[data-a=send]', el).addEventListener('click', async () => {
+      const batch = batches[i], files = batch.map(x => x.file);
+      if (phone) {
+        try { await navigator.share({ files, title: 'Art Catalogue photos' }); }
+        catch (e) { if (e.name !== 'AbortError') toast('Sharing failed: ' + e.message, 6000); return; }
+      } else files.forEach(download);
+      await DB.putMany('originals', batch.map(x => ({ ...x.rec, sent: Date.now() })));
+      if (++i >= batches.length) { done(); toast(`Sent ${plural(items.length, 'photo')} — check they’ve arrived in OneDrive`, 5000); }
+      else show();
+    });
+  });
+  renderTab();
 }
 
 /* =========================================================================
@@ -1504,6 +1591,7 @@ async function renderMore() {
   const est = await navigator.storage?.estimate?.().catch(() => null);
   const persisted = await navigator.storage?.persisted?.().catch(() => null);
   const n = settings.changes;
+  const unsent = settings.canEdit ? await unsentOriginals().catch(() => []) : [];
   sec.innerHTML = `<div class="wrap"><div class="top"><h1>Backup</h1></div>
     <div class="panel">
       <h2>Your catalogue</h2>
@@ -1516,6 +1604,12 @@ async function renderMore() {
       <p>Last backup: <b>${fmtTime(LS.get('lastBackup'))}</b>${n ? ` · ${plural(n, 'change')} since` : ''}</p>
       <button class="btn primary wide" data-a="backup">Back up to OneDrive</button>
       <p class="hint">Makes one file containing everything — details, photos and documents. Your data lives only on this phone, so back up regularly.</p>
+    </div>
+    <div class="panel">
+      <h2>Full-quality photos</h2>
+      <p>${unsent.length ? `<b>${plural(unsent.length, 'photo')}</b> waiting to send (${fmtBytes(unsent.reduce((s, x) => s + x.file.size, 0))})` : 'All sent'}</p>
+      <button class="btn wide" data-a="originals"${unsent.length ? '' : ' disabled'}>Send to OneDrive…</button>
+      <p class="hint">The app keeps smaller copies for viewing. For My collection it also keeps each photo at full quality — send those to OneDrive to see them on your laptop. They aren’t in the backup file.</p>
     </div>` : ''}
     <div class="panel">
       <h2>Open a backup</h2>
@@ -1539,6 +1633,7 @@ async function renderMore() {
   sec.onclick = e => {
     const a = e.target.closest('[data-a]')?.dataset.a;
     if (a === 'backup') doBackup();
+    if (a === 'originals') sendOriginals();
     if (a === 'restore') doRestore();
     if (a === 'csv') exportCsv();
     if (a === 'pdf') exportPdfDlg();
